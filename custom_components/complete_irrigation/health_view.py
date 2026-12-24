@@ -220,6 +220,11 @@ class IrrigationHealthView(HomeAssistantView):
                     "lockout_until": (
                         coord.lockout_until.isoformat() if coord.lockout_until else None
                     ),
+                    "freeze_pause": (
+                        coord.freeze_public_state()
+                        if callable(getattr(coord, "freeze_public_state", None))
+                        else None
+                    ),
                 },
                 "schedules": schedules,
                 "loops": loops,

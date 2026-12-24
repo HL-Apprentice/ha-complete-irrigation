@@ -530,11 +530,29 @@ set_weather_config:
         object:
     temperature_sensor:
       name: Temperature sensor
-      description: Sensor reporting current outdoor temperature in °F (for hot weather boost).
+      description: Sensor reporting current outdoor temperature. Used for the hot-weather boost and the freeze pause. Fahrenheit and Celsius are both accepted.
       required: false
       selector:
         entity:
           domain: sensor
+    freeze_pause_enabled:
+      name: Freeze pause enabled
+      description: When true (the default), scheduled runs other than the birdbath do not start at or below the freeze threshold. An unavailable or non-numeric temperature sensor does not pause watering.
+      required: false
+      default: true
+      selector:
+        boolean:
+    freeze_threshold_f:
+      name: Freeze pause threshold (°F)
+      description: Scheduled runs other than the birdbath pause at or below this Fahrenheit temperature. Default 34. Celsius sensor readings are converted before the comparison.
+      required: false
+      default: 34
+      selector:
+        number:
+          min: -20
+          max: 50
+          step: 1
+          mode: box
     hot_threshold_f:
       name: Hot weather threshold (°F)
       description: >

@@ -36,6 +36,7 @@ A Home Assistant custom integration for complete, sensor-driven irrigation contr
 - **Long runs on capped controllers (v1.25)** — a run longer than the controller's block size (default 58 min) is auto-delivered as back-to-back blocks with a 30-s gap; tune via `controller_max_run_minutes` / `block_gap_seconds`.
 - **Rain lockout** — Tempest (or any rainfall sensor) triggers an ET-scaled system-wide lockout: lockout length = effective rain divided by the live daily ETo, so it lasts as many days as the rain actually replaced — hotter forecast, shorter lockout (heat-graduated ceiling), with a configurable rain floor. **Multi-rain** support: bind several rain sensors; first is primary for lockout, all show on the banner.
 - **Hot weather boost** — temp threshold + runtime % boost.
+- **Freeze pause** — when the configured temperature sensor reads 34 F or below, scheduled runs do not start and a non-birdbath scheduled run already open is stopped. The birdbath (`switch.bird_bath`, or a birdbath schedule/zone name) is exempt and keeps running. Celsius readings are converted first. An unavailable or non-numeric sensor does not pause watering. Defaults: `freeze_pause_enabled` true, `freeze_threshold_f` 34. Change them with `set_weather_config`. There is no per-schedule opt-out.
 - **Moisture-driven runtime** — per-zone min/target/max with 4-band controller (saturated → skip; light → reduced; normal → base; urgent → +50%).
 - **Multi-sensor combine modes** per zone: average / lowest / highest / primary. Each sensor's reading + the combined value display side-by-side.
 - **Per-zone temperature + humidity sensors** (display-only) — chips on the Zones tab show live averaged values across multiple sensors.
@@ -174,7 +175,7 @@ Click **Configure** on a zone card to bind moisture sensors. If you pick more th
 Same Configure modal has an optional **Climate sensors** section. Bind one or more temperature and humidity sensors — they show as live chips in the Zones tab (averaged when multiple).
 
 ### Weather + rain lockout (Weather tab)
-Multi-pick rainfall sensors (first checked = primary for the lockout calc; all bound sensors show on the Today banner). Pick a temperature sensor; set hot-weather threshold and boost %. The Today banner gets a customizable ⚙️ gear to show/hide and reorder cells.
+Multi-pick rainfall sensors (first checked = primary for the lockout calc; all bound sensors show on the Today banner). Pick a temperature sensor; set hot-weather threshold and boost %. Freeze pause uses that same temperature sensor: at or below 34 F, every schedule except the birdbath is held, and the threshold can be changed with `complete_irrigation.set_weather_config` (`freeze_pause_enabled`, `freeze_threshold_f`). The Today banner gets a customizable ⚙️ gear to show/hide and reorder cells.
 
 ### Notifications (Notifications tab)
 Set notify target, master enable, quiet hours window, and toggle the daily low-moisture summary. **Send test** button verifies routing.
@@ -389,7 +390,7 @@ automations, and all documented in **Developer Tools → Actions** with field hi
 **Sensors, weather, notifications**
 | Service | Purpose |
 |---|---|
-| `set_weather_config` | Rain sensor(s), temperature, hot boost |
+| `set_weather_config` | Rain sensor(s), temperature, hot boost, freeze pause |
 | `set_zone_moisture` | Per-zone moisture/temp/humidity sensors + thresholds |
 | `clear_rain_lockout` | Manually end rain lockout |
 | `set_notification_config` | Where to send push, quiet hours, low-moisture toggle |

@@ -4,6 +4,27 @@ All notable changes to this integration. The format loosely follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the
 project uses [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+### Added
+
+- **Freeze pause.** When the configured temperature sensor reads at or below
+  34 F, scheduled runs do not start. The comparison converts a Celsius
+  reading to Fahrenheit first. `freeze_pause_enabled` (default true) and
+  `freeze_threshold_f` (default 34) are global config keys and can be set
+  with `set_weather_config`. There is no per-schedule opt-out:
+  `ignore_rain_lockout`, `ignore_wind`, and `ignore_hot_weather` do not
+  bypass the pause. The birdbath is exempt and keeps running, including a
+  birdbath run that is already open. A birdbath run is identified by the
+  zone entity `switch.bird_bath`, or by a birdbath zone or schedule name
+  when the entity id differs. Skipped occurrences are written to run
+  history as `freeze pause` and are not made up after the temperature
+  rises. A non-birdbath scheduled run that is already open is stopped and
+  recorded as `stopped for freeze`. An unavailable or non-numeric sensor
+  fails open, logs one warning, and does not pause watering. Freeze state
+  is on the health feed, the config payload, and
+  `binary_sensor.*_freeze_pause`. Schedule storage is unchanged.
+
 ## v1.64.0 — 2026-11-04 — minor
 
 **Rain lockout follows the storm and the heat, per zone type.**

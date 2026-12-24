@@ -4,6 +4,9 @@ Per-entry orchestrator. Each tick:
   1. Compute planned runs (next_runs)
   2. Resolve conflicts (resolve_conflicts, default policy = DEFER_NEW)
   3. Check rain lockout (skip a zone type while its lockout is active)
+  3b. Check freeze pause (skip every schedule except the birdbath at or
+      below the freeze threshold; stop a non-birdbath scheduled run that
+      is already open)
   4. For each due run:
        a. Read per-zone moisture sensors (if configured) → MoistureGate
        b. Read forecast → hot-weather boost multiplier
@@ -36,10 +39,14 @@ from .conflict_resolver import (
 )
 from .const import (
     DEFAULT_BUFFER_MINUTES,
+    DEFAULT_FREEZE_PAUSE_ENABLED,
+    DEFAULT_FREEZE_THRESHOLD_F,
     DEFAULT_ZONE_MAX_PCT,
     DEFAULT_ZONE_MIN_PCT,
     DEFAULT_ZONE_TARGET_PCT,
     DOMAIN,
+    FREEZE_THRESHOLD_MAX_F,
+    FREEZE_THRESHOLD_MIN_F,
     MAX_SCHEDULE_DURATION_MIN,
 )
 
@@ -96,7 +103,11 @@ from .run_history import (
 from .run_planner import due_runs_since, longest_run_span_minutes, next_runs
 from .schedule import ScheduleStore
 from .weather_gate import (
+    FREEZE_PAUSE_REASON,
+    FREEZE_STOP_REASON,
     RAIN_LOCKOUT_MIN_INCHES,
+    birdbath_freeze_exempt,
+    evaluate_freeze_pause,
     evaluate_hot_weather,
     evaluate_rain_lockout,
     evaluate_wind_defer,
@@ -345,6 +356,13 @@ class ScheduleCoordinator:
         self._rain_lockout: StoredRainLockout = StoredRainLockout()
         self._lockout_sensor_on: bool = False
         self._cancel_lockout_expiry = None
+        # Freeze pause is evaluated from the temperature sensor each tick.
+        # `_freeze_sensor_warned` keeps the fail-open warning to one line
+        # until the sensor recovers.
+        self._freeze_pause_on: bool = False
+        self._freeze_sensor_warned: bool = False
+        self._freeze_temp_f: float | None = None
+        self._freeze_sensor_ok: bool = False
         self._open_meteo_rain: dict[str, Any] | None = None
         self._open_meteo_rain_at: datetime | None = None
         self._om_fetch_inflight = False
@@ -1308,6 +1326,12 @@ class ScheduleCoordinator:
         from homeassistant.util import dt as dt_util
 
         now = dt_util.as_local(now)
+        # Freeze pause is checked even on the first tick so a scheduled
+        # valve that is already open is closed as soon as the coordinator
+        # is running. Birdbath runs are left alone.
+        await self._refresh_freeze_pause(now)
+        if self._freeze_pause_on:
+            await self._stop_scheduled_runs_for_freeze()
         if self._last_tick is None:
             self._last_tick = now
             return
@@ -1354,6 +1378,12 @@ class ScheduleCoordinator:
         # last_tick still advances either way.
         zone_buffer = self._config.get("zone_buffer_seconds")
         enabled_scheds = self._store.enabled_schedules()
+        # Freeze skips are recorded and ledgered BEFORE rain-lockout skips
+        # so a frozen occurrence is not also written as a rain-lockout skip,
+        # and so it cannot be deferred and fired after the temperature rises.
+        # Birdbath schedules stay in the firing set.
+        if enabled_scheds and self._freeze_pause_on:
+            await self._record_freeze_skips(enabled_scheds, last, now, zone_buffer)
         if enabled_scheds:
             await self._record_lockout_skips(enabled_scheds, last, now, zone_buffer)
         firing = [s for s in enabled_scheds if self._schedule_can_fire(s, now)]
@@ -1385,6 +1415,8 @@ class ScheduleCoordinator:
         # A multi-zone schedule can mix a locked type with an unlocked one.
         # Drop only the locked steps so they neither fire nor block the resolver.
         upcoming = [run for run in upcoming if not self._run_blocked_by_lockout(run, now)]
+        if self._freeze_pause_on:
+            upcoming = [run for run in upcoming if self._run_freeze_exempt(run)]
         # Honor a user-selected global conflict policy (Settings tab).
         # Unknown / missing → keep safe default of POLICY_DEFER_NEW.
         configured = self._config.get("conflict_policy", POLICY_DEFER_NEW)
@@ -1693,6 +1725,14 @@ class ScheduleCoordinator:
         ignore_wind = bool(sched and sched.ignore_wind)
         ignore_hot = bool(sched and sched.ignore_hot_weather)
 
+        # Freeze pause has no per-schedule opt-out. ignore_wind,
+        # ignore_hot_weather, and ignore_rain_lockout do not bypass it.
+        # The birdbath is the only exemption.
+        if self.freeze_pause_active() and not self._run_freeze_exempt(run):
+            status = self.freeze_public_state()
+            triggers["freeze_pause"] = status
+            skip_reasons.append(FREEZE_PAUSE_REASON)
+
         adjusted_minutes, m_skip = self._evaluate_moisture_gate(
             zone_cfg, zone_id, adjusted_minutes, triggers
         )
@@ -1925,6 +1965,13 @@ class ScheduleCoordinator:
         soak_max_cycles is exhausted (then notify + cooldown).
         """
         for zone_id, zone_cfg in (self._config.get("zones") or {}).items():
+            if self.freeze_pause_active() and not self._zone_freeze_exempt(zone_id):
+                # Automatic soak watering follows the same freeze pause as
+                # schedules. A birdbath zone is exempt.
+                if zone_id in self._soak_state:
+                    _LOGGER.info("Auto-soak %s: freeze pause active, abandoning", zone_id)
+                    self._soak_state.pop(zone_id, None)
+                continue
             if self.is_zone_locked_out(zone_id, now):
                 # This zone's type is locked. Other types keep soaking.
                 if zone_id in self._soak_state:
@@ -3042,6 +3089,8 @@ class ScheduleCoordinator:
             return
         wrote = False
         for run in due:
+            if insertion_key(run) in (self._config.get("fired_occurrences") or {}):
+                continue
             if not self.is_zone_locked_out(run.zone_entity_id, now):
                 continue
             zone_type = self.zone_lockout_type(run.zone_entity_id)
@@ -3079,6 +3128,277 @@ class ScheduleCoordinator:
                 await self.async_save_run_history()
             except Exception:
                 _LOGGER.debug("rain lockout skip history not persisted", exc_info=True)
+
+    # ── Freeze pause ──────────────────────────────────────────────
+
+    def freeze_pause_enabled(self) -> bool:
+        """Global switch. Missing key means the default (on).
+
+        Only an explicit false turns the pause off. A wrong type does not
+        disable it: ``bool("false")`` is true in Python, and a corrupt value
+        must not silently drop freeze protection.
+        """
+        raw = self._config.get("freeze_pause_enabled", DEFAULT_FREEZE_PAUSE_ENABLED)
+        if raw is None:
+            return DEFAULT_FREEZE_PAUSE_ENABLED
+        if isinstance(raw, bool):
+            return raw
+        if isinstance(raw, (int, float)) and raw in (0, 1) and not isinstance(raw, bool):
+            return bool(raw)
+        if isinstance(raw, str):
+            token = raw.strip().lower()
+            if token in ("false", "0", "off", "no"):
+                return False
+            if token in ("true", "1", "on", "yes"):
+                return True
+        _LOGGER.warning(
+            "Freeze pause: ignoring invalid freeze_pause_enabled %r; leaving the pause enabled",
+            raw,
+        )
+        return DEFAULT_FREEZE_PAUSE_ENABLED
+
+    def freeze_threshold_f(self) -> float:
+        """Pause threshold in Fahrenheit. Missing, invalid, or out of range uses 34."""
+        raw = self._config.get("freeze_threshold_f", DEFAULT_FREEZE_THRESHOLD_F)
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            _LOGGER.warning(
+                "Freeze pause: ignoring invalid freeze_threshold_f %r; using %.0f F",
+                raw,
+                DEFAULT_FREEZE_THRESHOLD_F,
+            )
+            return float(DEFAULT_FREEZE_THRESHOLD_F)
+        if (
+            not math.isfinite(value)
+            or value < FREEZE_THRESHOLD_MIN_F
+            or value > FREEZE_THRESHOLD_MAX_F
+        ):
+            _LOGGER.warning(
+                "Freeze pause: freeze_threshold_f %r is out of range; using %.0f F",
+                raw,
+                DEFAULT_FREEZE_THRESHOLD_F,
+            )
+            return float(DEFAULT_FREEZE_THRESHOLD_F)
+        return value
+
+    def _read_freeze_temperature_f(self) -> float | None:
+        """Configured temperature sensor, converted to Fahrenheit.
+
+        Uses only ``temperature_sensor``. A weather-entity fallback would
+        hide a dead sensor and pause (or fail to pause) on the wrong
+        reading. Unavailable, unknown, or non-numeric -> None.
+        """
+        ent = self._config.get("temperature_sensor")
+        if not ent or not isinstance(ent, str):
+            return None
+        try:
+            state = self._hass.states.get(ent)
+        except Exception:
+            _LOGGER.warning(
+                "Freeze pause: could not read temperature sensor %s; not pausing",
+                ent,
+                exc_info=True,
+            )
+            return None
+        if state is None or state.state in ("unknown", "unavailable", "", None):
+            return None
+        unit = None
+        attrs = getattr(state, "attributes", None)
+        if isinstance(attrs, dict):
+            unit = attrs.get("unit_of_measurement")
+            if unit is not None and not isinstance(unit, str):
+                unit = str(unit)
+        return temp_to_fahrenheit(state.state, unit)
+
+    def freeze_pause_active(self) -> bool:
+        """True when non-birdbath scheduled watering must not run."""
+        return bool(self._freeze_pause_on)
+
+    def freeze_public_state(self) -> dict[str, Any]:
+        """Freeze-pause snapshot for the health feed, config payload, and sensor."""
+        return {
+            "enabled": self.freeze_pause_enabled(),
+            "active": bool(self._freeze_pause_on),
+            "threshold_f": self.freeze_threshold_f(),
+            "temperature_f": self._freeze_temp_f,
+            "sensor_ok": bool(self._freeze_sensor_ok),
+            "temperature_sensor": self._config.get("temperature_sensor"),
+            "birdbath_exempt": True,
+            "birdbath_zone": "switch.bird_bath",
+        }
+
+    def _zone_freeze_exempt(self, zone_entity_id: str, schedule_name: str = "") -> bool:
+        return birdbath_freeze_exempt(
+            zone_entity_id=zone_entity_id,
+            schedule_name=schedule_name,
+            zone_name=self._zone_friendly(zone_entity_id),
+        )
+
+    def _run_freeze_exempt(self, run) -> bool:
+        sched = self._store.get(getattr(run, "schedule_id", None))
+        schedule_name = getattr(run, "schedule_name", "") or (sched.name if sched else "")
+        return self._zone_freeze_exempt(run.zone_entity_id, schedule_name)
+
+    def _session_is_scheduled(self, session: dict[str, Any] | None) -> bool:
+        info = session or {}
+        if info.get("source") == "scheduled":
+            return True
+        if info.get("schedule_id"):
+            return True
+        triggers = info.get("triggers") if isinstance(info.get("triggers"), dict) else {}
+        return "auto_soak" in triggers
+
+    def _session_freeze_exempt(self, zone_entity_id: str, session: dict[str, Any] | None) -> bool:
+        info = session or {}
+        return self._zone_freeze_exempt(zone_entity_id, str(info.get("schedule_name") or ""))
+
+    async def _refresh_freeze_pause(self, _now: datetime | None = None) -> None:
+        """Re-read the temperature sensor and update the freeze-pause flag."""
+        enabled = self.freeze_pause_enabled()
+        threshold = self.freeze_threshold_f()
+        temp_f = self._read_freeze_temperature_f() if enabled else None
+        sensor_ok = temp_f is not None
+        if enabled and not sensor_ok:
+            if not self._freeze_sensor_warned:
+                _LOGGER.warning(
+                    "Freeze pause: temperature sensor %s is unavailable or non-numeric; "
+                    "not pausing (fail open so the yard still gets watered)",
+                    self._config.get("temperature_sensor") or "(not configured)",
+                )
+                self._freeze_sensor_warned = True
+        else:
+            self._freeze_sensor_warned = False
+        active = evaluate_freeze_pause(temp_f, threshold, enabled=enabled)
+        changed = active != self._freeze_pause_on
+        self._freeze_temp_f = temp_f
+        self._freeze_sensor_ok = sensor_ok if enabled else False
+        self._freeze_pause_on = active
+        if changed:
+            _LOGGER.info(
+                "Freeze pause %s (temp %s F, threshold %s F)",
+                "active" if active else "cleared",
+                temp_f,
+                threshold,
+            )
+            self._notify_lockout_change()
+
+    async def _record_freeze_skips(
+        self, schedules, last: datetime, now: datetime, zone_buffer
+    ) -> None:
+        """Skip and ledger every non-birdbath occurrence whose time has arrived.
+
+        The lookback matches the tick horizon so a run deferred from earlier
+        is consumed here instead of firing late after the freeze ends.
+        """
+        if last is None:
+            return
+        horizon = timedelta(
+            minutes=max(
+                DEFAULT_CASCADE_CAP_MINUTES,
+                longest_run_span_minutes(schedules, zone_buffer) + DEFAULT_BUFFER_MINUTES,
+            )
+        )
+        try:
+            runs = next_runs(
+                schedules,
+                from_dt=last - horizon,
+                until_dt=now + timedelta(seconds=1),
+                zone_buffer_seconds=int(zone_buffer) if zone_buffer is not None else None,
+                sun_times=self.sun_times,
+            )
+        except Exception:
+            _LOGGER.exception("freeze pause skip scan failed")
+            return
+        ledger = self._config.get("fired_occurrences") or {}
+        wrote = False
+        status = self.freeze_public_state()
+        for run in runs:
+            if self._run_freeze_exempt(run):
+                continue
+            start = run.scheduled_start_at or run.start_at
+            if start > now:
+                continue
+            if insertion_key(run) in ledger:
+                continue
+            friendly = self._zone_friendly(run.zone_entity_id) or run.zone_entity_id
+            try:
+                self._run_history.record_skipped(
+                    zone_entity_id=run.zone_entity_id,
+                    zone_name=friendly,
+                    requested_minutes=run.duration_minutes,
+                    schedule_id=run.schedule_id,
+                    schedule_name=run.schedule_name,
+                    fired_at=now,
+                    reason=FREEZE_PAUSE_REASON,
+                    triggers={"freeze_pause": status},
+                )
+            except Exception:
+                _LOGGER.exception("freeze pause skip record failed for %s", run.zone_entity_id)
+                continue
+            self._record_run_fired(run, now)
+            ledger = self._config.get("fired_occurrences") or {}
+            wrote = True
+            _LOGGER.info(
+                "Skipped %s (%s) - %s",
+                run.zone_entity_id,
+                run.schedule_name,
+                FREEZE_PAUSE_REASON,
+            )
+        if wrote:
+            try:
+                await self.async_save_run_history()
+            except Exception:
+                _LOGGER.debug("freeze pause skip history not persisted", exc_info=True)
+
+    async def _stop_scheduled_runs_for_freeze(self) -> None:
+        """Stop open scheduled runs that are not the birdbath.
+
+        Manual runs stay up. A birdbath run already in progress is left
+        running. Chunked block timers are cancelled so a later block cannot
+        reopen the valve.
+        """
+        sessions = dict(self._config.get("active_run_sessions") or {})
+        zones: list[str] = []
+        for zone, session in sessions.items():
+            if not isinstance(session, dict):
+                continue
+            if not self._session_is_scheduled(session):
+                continue
+            if self._session_freeze_exempt(zone, session):
+                continue
+            zones.append(zone)
+        # A running history row covers a scheduled valve whose session was
+        # already cleared but the switch is still commanded on.
+        try:
+            running = self._run_history.running_records()
+        except Exception:
+            running = []
+        for rec in running:
+            if getattr(rec, "source", "") != "scheduled":
+                continue
+            zone = rec.zone_entity_id
+            if zone in zones:
+                continue
+            if self._zone_freeze_exempt(zone, getattr(rec, "schedule_name", "") or ""):
+                continue
+            zones.append(zone)
+        if not zones:
+            return
+        from .services import async_stop_zone_with_reason
+
+        for zone in zones:
+            try:
+                await async_stop_zone_with_reason(
+                    self._hass,
+                    zone,
+                    reason=FREEZE_STOP_REASON,
+                    entry_id=self._entry_id,
+                )
+            except Exception:
+                _LOGGER.exception("freeze pause failed to stop %s", zone)
+                continue
+            _LOGGER.info("Stopped %s - %s", zone, FREEZE_STOP_REASON)
 
     # ── Weather helpers ───────────────────────────────────────────
 
@@ -3510,6 +3830,29 @@ class ScheduleCoordinator:
             if zone not in live:
                 continue
             if item["action"] == "resume":
+                session_meta = item.get("session") or live.get(zone) or {}
+                if (
+                    self.freeze_pause_active()
+                    and self._session_is_scheduled(session_meta)
+                    and not self._session_freeze_exempt(zone, session_meta)
+                ):
+                    # A scheduled run interrupted by a restart must not resume
+                    # into a freeze. Close it out; do not make up the water.
+                    self._config.get("active_run_sessions", {}).pop(zone, None)
+                    await self._hass.services.async_call(
+                        "switch", "turn_off", {"entity_id": zone}, blocking=False
+                    )
+                    self._run_history.abort_run(
+                        zone,
+                        ended_at=dt_util.now(),
+                        reason=FREEZE_STOP_REASON,
+                    )
+                    _LOGGER.info(
+                        "Restart fail-over: %s not resumed — %s",
+                        zone,
+                        FREEZE_STOP_REASON,
+                    )
+                    continue
                 # Gate on switch availability — a slow cloud reconnect (Rachio)
                 # must NOT lose the run. If the switch isn't ready, keep the
                 # session and retry rather than firing run_zone (which would

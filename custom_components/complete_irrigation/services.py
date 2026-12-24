@@ -370,6 +370,9 @@ _SET_WEATHER_CONFIG_SCHEMA = vol.Schema(
         ),
         vol.Optional("temperature_sensor"): cv.entity_id,
         vol.Optional("hot_threshold_f"): vol.All(vol.Coerce(float), vol.Range(min=50, max=130)),
+        # Freeze pause. Defaults (enabled, 34 F) apply when the keys are absent.
+        vol.Optional("freeze_pause_enabled"): cv.boolean,
+        vol.Optional("freeze_threshold_f"): vol.All(vol.Coerce(float), vol.Range(min=-20, max=50)),
         vol.Optional("boost_percent"): vol.All(vol.Coerce(int), vol.Range(min=0, max=100)),
         # PRD #52 — wind-based defer. 0 (default) disables; otherwise
         # current wind ≥ threshold causes scheduled runs to skip.
@@ -1924,6 +1927,55 @@ async def handle_stop_zone(hass: HomeAssistant, call: ServiceCall) -> None:
     ) or entity_id
     _schedule_valve_verify_off(hass, entry_data, entity_id, coord, stop_friendly)
     _LOGGER.info("Stopped manual run for %s by request", entity_id)
+
+
+async def async_stop_zone_with_reason(
+    hass: HomeAssistant,
+    entity_id: str,
+    *,
+    reason: str,
+    entry_id: str | None = None,
+) -> None:
+    """Stop one zone with the same cleanup as stop_zone, and a caller reason.
+
+    Used by freeze pause so a scheduled run is recorded as stopped for
+    freeze rather than as a user Stop. Cancels chunked block timers so a
+    later block cannot reopen the valve. Does not start any other zone.
+    """
+    entry_data = None
+    if entry_id is not None:
+        entry_data = (hass.data.get(DOMAIN) or {}).get(entry_id)
+    if entry_data is None:
+        entry_data = _find_entry_data(hass, entity_id)
+    if entry_data is None:
+        _LOGGER.warning("freeze stop for %s ignored — zone is not configured", entity_id)
+        return
+
+    entry_data["manual_runs"].stop(entity_id)
+    _clear_external_off(entry_data, entity_id)
+    _cancel_handles(entry_data, entity_id)
+    _cancel_block_timers(entry_data, entity_id)
+    await hass.services.async_call(
+        "switch",
+        SERVICE_TURN_OFF,
+        {"entity_id": entity_id},
+        blocking=False,
+    )
+    coord = entry_data.get("coordinator")
+    if coord is not None:
+        coord.run_history.abort_run(
+            entity_id,
+            ended_at=dt_util.utcnow(),
+            reason=reason,
+        )
+        await coord.async_save_run_history()
+    _clear_active_session(hass, coord, entity_id)
+    stop_state = hass.states.get(entity_id)
+    stop_friendly = (
+        stop_state.attributes.get("friendly_name") if stop_state else None
+    ) or entity_id
+    _schedule_valve_verify_off(hass, entry_data, entity_id, coord, stop_friendly)
+    _LOGGER.info("Stopped %s (%s)", entity_id, reason)
 
 
 async def handle_add_schedule(hass: HomeAssistant, call: ServiceCall) -> None:
@@ -3896,6 +3948,8 @@ async def handle_set_weather_config(hass: HomeAssistant, call: ServiceCall) -> N
         "temperature_sensor",
         "hot_threshold_f",
         "boost_percent",
+        "freeze_pause_enabled",
+        "freeze_threshold_f",
         "wind_sensor",
         "wind_defer_mph",
         "eto_in_week",

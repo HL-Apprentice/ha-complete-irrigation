@@ -10,6 +10,8 @@ import pytest
 
 from custom_components.complete_irrigation.weather_gate import (
     HotWeatherDecision,
+    birdbath_freeze_exempt,
+    evaluate_freeze_pause,
     evaluate_hot_weather,
     evaluate_rain_lockout,
     rain_lockout_max_hours,
@@ -153,6 +155,40 @@ def test_rain_to_inches_converts_units():
     assert rain_to_inches("nan", "mm") is None
     assert rain_to_inches("not-a-number", "in") is None
     assert rain_to_inches(None, "in") is None
+
+
+def test_freeze_pause_at_or_below_threshold():
+    assert evaluate_freeze_pause(34.0, 34.0) is True
+    assert evaluate_freeze_pause(33.9, 34.0) is True
+    assert evaluate_freeze_pause(34.1, 34.0) is False
+    assert evaluate_freeze_pause(20.0, 34.0, enabled=False) is False
+
+
+def test_freeze_pause_fails_open_without_a_numeric_reading():
+    assert evaluate_freeze_pause(None, 34.0) is False
+    assert evaluate_freeze_pause(float("nan"), 34.0) is False
+    assert evaluate_freeze_pause(float("inf"), 34.0) is False
+
+
+def test_birdbath_freeze_exemption_is_explicit():
+    assert birdbath_freeze_exempt(zone_entity_id="switch.bird_bath") is True
+    assert (
+        birdbath_freeze_exempt(zone_entity_id="switch.fountain", schedule_name="Bird Bath") is True
+    )
+    assert birdbath_freeze_exempt(zone_entity_id="switch.birdbath") is True
+    assert (
+        birdbath_freeze_exempt(zone_entity_id="switch.front_lawn", schedule_name="Front lawn")
+        is False
+    )
+    # A weather-gate opt-out is not a birdbath exemption.
+    assert (
+        birdbath_freeze_exempt(
+            zone_entity_id="switch.patio",
+            schedule_name="Patio misters",
+            zone_name="Patio",
+        )
+        is False
+    )
 
 
 def test_temp_to_fahrenheit_converts_units():

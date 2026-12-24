@@ -1,8 +1,11 @@
-"""Binary sensor platform — rain lockout status.
+"""Binary sensor platform — rain lockout and freeze pause status.
 
 `binary_sensor.complete_irrigation_rain_lockout` is `on` while a
 rain-driven lockout is active (no schedules will fire), with the lockout
 end time exposed as the `until` attribute.
+
+`binary_sensor.complete_irrigation_freeze_pause` is `on` while the
+freeze pause is holding non-birdbath schedules.
 """
 
 from __future__ import annotations
@@ -28,7 +31,12 @@ async def async_setup_entry(
 ) -> None:
     entry_data = hass.data[DOMAIN][entry.entry_id]
     coordinator = entry_data["coordinator"]
-    async_add_entities([RainLockoutBinarySensor(coordinator, entry.entry_id)])
+    async_add_entities(
+        [
+            RainLockoutBinarySensor(coordinator, entry.entry_id),
+            FreezePauseBinarySensor(coordinator, entry.entry_id),
+        ]
+    )
 
 
 class RainLockoutBinarySensor(BinarySensorEntity):
@@ -81,6 +89,56 @@ class RainLockoutBinarySensor(BinarySensorEntity):
         }
 
     def _lockout_changed(self) -> None:
+        """Called by the coordinator on state changes."""
+        if self.hass is not None:
+            self.async_write_ha_state()
+
+
+class FreezePauseBinarySensor(BinarySensorEntity):
+    """True while freeze pause is holding non-birdbath schedules."""
+
+    _attr_has_entity_name = True
+    _attr_name = "Freeze pause"
+    _attr_icon = "mdi:snowflake-alert"
+    _attr_should_poll = False
+
+    def __init__(self, coordinator, entry_id: str) -> None:
+        self._coordinator = coordinator
+        self._entry_id = entry_id
+        self._attr_unique_id = f"{DOMAIN}_{entry_id}_freeze_pause"
+        coordinator.register_lockout_listener(self._freeze_changed)
+
+    @property
+    def device_info(self) -> DeviceInfo:
+        return DeviceInfo(
+            identifiers={(DOMAIN, self._entry_id)},
+            name=NAME,
+            manufacturer="HL-Apprentice",
+            entry_type=None,
+        )
+
+    @property
+    def is_on(self) -> bool:
+        active = getattr(self._coordinator, "freeze_pause_active", None)
+        return bool(active()) if callable(active) else False
+
+    @property
+    def extra_state_attributes(self) -> dict:
+        public = getattr(self._coordinator, "freeze_public_state", None)
+        snapshot = public() if callable(public) else {}
+        if not isinstance(snapshot, dict):
+            snapshot = {}
+        return {
+            "enabled": snapshot.get("enabled"),
+            "threshold_f": snapshot.get("threshold_f"),
+            "temperature_f": snapshot.get("temperature_f"),
+            "sensor_ok": snapshot.get("sensor_ok"),
+            "temperature_sensor": snapshot.get("temperature_sensor"),
+            "birdbath_exempt": snapshot.get("birdbath_exempt"),
+            "birdbath_zone": snapshot.get("birdbath_zone"),
+        }
+
+    def _freeze_changed(self) -> None:
         """Called by the coordinator on state changes."""
         if self.hass is not None:
             self.async_write_ha_state()

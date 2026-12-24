@@ -90,6 +90,9 @@ async def get_config(hass, connection, msg):
     public = getattr(coord, "lockout_public_state", None)
     if callable(public):
         payload["rain_lockout"] = public()
+    freeze = getattr(coord, "freeze_public_state", None)
+    if callable(freeze):
+        payload["freeze_pause"] = freeze()
     connection.send_result(msg["id"], payload)
 
 
