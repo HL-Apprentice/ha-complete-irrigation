@@ -569,7 +569,7 @@ async def test_lockout_store_round_trip_does_not_touch_schedules(monkeypatch):
     saved: list[str] = []
 
     class FakeStore:
-        def __init__(self, _hass, _version, key):
+        def __init__(self, _hass, _version, key, **_kwargs):
             self.key = key
 
         async def async_load(self):
@@ -612,7 +612,7 @@ async def test_setup_and_reload_do_not_rewrite_schedules_or_enabled_flags(monkey
     saved: list[str] = []
 
     class FakeStore:
-        def __init__(self, _hass, _version, key):
+        def __init__(self, _hass, _version, key, **_kwargs):
             self.key = key
 
         async def async_load(self):

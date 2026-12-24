@@ -31,6 +31,7 @@ from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.event import async_call_later, async_track_state_change_event
 from homeassistant.util import dt as dt_util
 
+from . import flow_glue
 from .care_tasks import (
     CARE_KINDS,
     CARE_PLAN_PRESETS,
@@ -99,6 +100,9 @@ SERVICE_SET_WEATHER_CONFIG = "set_weather_config"
 SERVICE_SET_ZONE_MOISTURE = "set_zone_moisture"
 SERVICE_CLEAR_RAIN_LOCKOUT = "clear_rain_lockout"
 SERVICE_EXTEND_RAIN_LOCKOUT = "extend_rain_lockout"
+SERVICE_SET_LEAK_CONFIG = "set_leak_config"
+SERVICE_CLEAR_LEAK_LOCKOUT = "clear_leak_lockout"
+SERVICE_RESET_FLOW_BASELINES = "reset_flow_baselines"
 SERVICE_SET_NOTIFICATION_CONFIG = "set_notification_config"
 SERVICE_TEST_NOTIFICATION = "test_notification"
 SERVICE_START_ESTABLISHMENT = "start_establishment"
@@ -156,6 +160,9 @@ _RUN_ZONE_SCHEMA = vol.Schema(
             vol.Coerce(float),
             vol.Range(min=1, max=MAX_SCHEDULE_DURATION_MIN),
         ),
+        # v1.64 — a zone locked out by leak detection refuses to run unless
+        # the user explicitly overrides (mirrors ignore_rain_lockout).
+        vol.Optional("ignore_leak_lockout", default=False): cv.boolean,
     }
 )
 
@@ -448,6 +455,47 @@ _EXTEND_RAIN_LOCKOUT_SCHEMA = vol.Schema(
             ("all", "deep_drip", "flowers_garden", "turf")
         ),
         vol.Optional("days", default=1): vol.All(vol.Coerce(float), vol.Range(min=0.25, max=14)),
+    }
+)
+
+# v1.65 — leak detection from a water flow meter
+_SET_LEAK_CONFIG_SCHEMA = vol.Schema(
+    {
+        # The CUMULATIVE meter entity (state_class total_increasing). Empty
+        # string clears it and disarms monitoring.
+        vol.Optional("flow_sensor"): vol.Any("", cv.entity_id),
+        # v1.65 — instantaneous flow-rate sensor (L/min, gal/min, m³/h...).
+        # Either meter shape (or both) arms the feature.
+        vol.Optional("flow_rate_sensor"): vol.Any("", cv.entity_id),
+        vol.Optional("leak_detection_enabled"): cv.boolean,
+        vol.Optional("leak_threshold_pct"): vol.All(vol.Coerce(float), vol.Range(min=5, max=500)),
+        vol.Optional("leak_min_margin_l"): vol.All(vol.Coerce(float), vol.Range(min=0, max=1000)),
+        vol.Optional("leak_grace_seconds"): vol.All(vol.Coerce(int), vol.Range(min=0, max=1800)),
+        vol.Optional("leak_min_runs"): vol.All(vol.Coerce(int), vol.Range(min=1, max=20)),
+        vol.Optional("leak_auto_shutoff"): cv.boolean,
+        # v1.65 — steady-rate deviation thresholds (percent, both directions)
+        # and the display unit for every water-volume surface.
+        vol.Optional("flow_deviation_low_pct"): vol.All(
+            vol.Coerce(float), vol.Range(min=1, max=50)
+        ),
+        vol.Optional("flow_deviation_high_pct"): vol.All(
+            vol.Coerce(float), vol.Range(min=1, max=50)
+        ),
+        vol.Optional("flow_display_unit"): vol.In(["L", "gal"]),
+    }
+)
+
+_CLEAR_LEAK_LOCKOUT_SCHEMA = vol.Schema(
+    {
+        # Omit to clear every locked-out zone.
+        vol.Optional("entity_id"): cv.entity_id,
+    }
+)
+
+_RESET_FLOW_BASELINES_SCHEMA = vol.Schema(
+    {
+        # Omit to reset every zone's learned baseline.
+        vol.Optional("entity_id"): cv.entity_id,
     }
 )
 
@@ -1234,6 +1282,10 @@ def _record_active_session(
     if blocks and len(blocks) > 1 and block_gap_seconds:
         session["blocks"] = [int(b) for b in blocks]
         session["block_gap_seconds"] = int(block_gap_seconds)
+    # v1.64 — stamp the flow meter so the leak monitor can judge this run and
+    # (when it ends clean + solo) learn its baseline. Must run BEFORE the
+    # session is inserted: concurrency marking reads the OTHER active runs.
+    flow_glue.capture_run_start(hass, coord, session)
     coord.config.setdefault("active_run_sessions", {})[zone] = session
     hass.async_create_task(coord.async_save_config())
 
@@ -1244,7 +1296,10 @@ def _clear_active_session(hass: HomeAssistant, coord, zone: str) -> None:
     if coord is None:
         return
     sessions = coord.config.get("active_run_sessions")
-    if sessions and sessions.pop(zone, None) is not None:
+    popped = sessions.pop(zone, None) if sessions else None
+    if popped is not None:
+        # v1.64 — a clean, solo, unflagged run teaches the zone's baseline.
+        flow_glue.learn_run_end(hass, coord, zone, popped)
         hass.async_create_task(coord.async_save_config())
 
 
@@ -1546,6 +1601,24 @@ async def handle_run_zone(hass: HomeAssistant, call: ServiceCall) -> None:
             entity_id,
         )
         return
+
+    # v1.64 — a zone flagged by leak detection stays dry until a human clears
+    # it (or explicitly overrides). Sitting HERE, the gate covers every path:
+    # manual runs, scheduled fires, and restart resumes all funnel through.
+    _leak_cfg = getattr(entry_data.get("coordinator"), "config", None) or {}
+    if entity_id in (_leak_cfg.get("leak_lockouts") or {}):
+        override = bool(data.get("ignore_leak_lockout"))
+        # Bypassing a leak lockout re-opens a zone that used far more water
+        # than normal. Only an admin (or a system/automation context) may do it.
+        if override and not await _require_admin(hass, call):
+            override = False
+        if not override:
+            _LOGGER.warning(
+                "run_zone refused for %s: leak lockout active (clear_leak_lockout "
+                "to re-enable, or pass ignore_leak_lockout)",
+                entity_id,
+            )
+            return
 
     # v1.25 — controllers (Rachio) cap each zone activation at a fixed number
     # of minutes; a longer run can't be delivered in one activation. Split it
@@ -3978,6 +4051,82 @@ async def handle_extend_rain_lockout(hass: HomeAssistant, call: ServiceCall) -> 
     )
 
 
+async def handle_set_leak_config(hass: HomeAssistant, call: ServiceCall) -> None:
+    """v1.65 — configure leak detection (flow meter + thresholds + shutoff)."""
+    if not await _require_admin(hass, call):  # config write — admin only
+        return
+    data = _SET_LEAK_CONFIG_SCHEMA(dict(call.data))
+    coord = _find_coordinator(hass)
+    if coord is None:
+        return
+    for key in (
+        "flow_sensor",
+        "flow_rate_sensor",
+        "leak_detection_enabled",
+        "leak_threshold_pct",
+        "leak_min_margin_l",
+        "leak_grace_seconds",
+        "leak_min_runs",
+        "leak_auto_shutoff",
+        "flow_deviation_low_pct",
+        "flow_deviation_high_pct",
+        "flow_display_unit",
+    ):
+        if key in data:
+            coord.config[key] = data[key]
+    await coord.async_save_config()
+    # Re-arm against the (possibly new) sensor; disarms when cleared/disabled.
+    flow_glue.async_arm_flow_monitor(hass, coord)
+    _LOGGER.info(
+        "Leak config updated: sensor=%s enabled=%s auto_shutoff=%s",
+        coord.config.get("flow_sensor") or "(none)",
+        coord.config.get("leak_detection_enabled", False),
+        coord.config.get("leak_auto_shutoff", False),
+    )
+
+
+async def handle_clear_leak_lockout(hass: HomeAssistant, call: ServiceCall) -> None:
+    """v1.65 — re-enable a zone (or all zones) after a leak was addressed."""
+    if not await _require_admin(hass, call):  # re-enables a locked-out zone — admin only
+        return
+    data = _CLEAR_LEAK_LOCKOUT_SCHEMA(dict(call.data))
+    coord = _find_coordinator(hass)
+    if coord is None:
+        return
+    lockouts = coord.config.get("leak_lockouts") or {}
+    target = data.get("entity_id")
+    if target:
+        cleared = [target] if lockouts.pop(target, None) is not None else []
+    else:
+        cleared = sorted(lockouts)
+        lockouts.clear()
+    coord.config["leak_lockouts"] = lockouts
+    await coord.async_save_config()
+    _LOGGER.info("Leak lockout cleared for %s", ", ".join(cleared) or "(nothing was locked)")
+
+
+async def handle_reset_flow_baselines(hass: HomeAssistant, call: ServiceCall) -> None:
+    """v1.65 — forget learned water-use baselines (one zone, or all).
+
+    Needed after hardware changes: new emitters/heads change a zone's honest
+    rate, and the old baseline would flag the new normal as a leak."""
+    if not await _require_admin(hass, call):  # destructive — admin only
+        return
+    data = _RESET_FLOW_BASELINES_SCHEMA(dict(call.data))
+    coord = _find_coordinator(hass)
+    if coord is None:
+        return
+    target = data.get("entity_id")
+    baselines = coord.config.get("flow_baselines") or {}
+    if target:
+        baselines.pop(target, None)
+    else:
+        baselines = {}
+    coord.config["flow_baselines"] = baselines
+    await coord.async_save_config()
+    _LOGGER.info("Flow baselines reset for %s", target or "all zones")
+
+
 async def handle_set_notification_config(hass: HomeAssistant, call: ServiceCall) -> None:
     if not await _require_admin(hass, call):  # config write — admin only
         return
@@ -4216,6 +4365,14 @@ _SERVICES: list[tuple[str, Any, Any, Any]] = [
     (SERVICE_SET_ZONE_MOISTURE, handle_set_zone_moisture, _SET_ZONE_MOISTURE_SCHEMA, None),
     (SERVICE_CLEAR_RAIN_LOCKOUT, handle_clear_rain_lockout, _CLEAR_RAIN_LOCKOUT_SCHEMA, None),
     (SERVICE_EXTEND_RAIN_LOCKOUT, handle_extend_rain_lockout, _EXTEND_RAIN_LOCKOUT_SCHEMA, None),
+    (SERVICE_SET_LEAK_CONFIG, handle_set_leak_config, _SET_LEAK_CONFIG_SCHEMA, None),
+    (SERVICE_CLEAR_LEAK_LOCKOUT, handle_clear_leak_lockout, _CLEAR_LEAK_LOCKOUT_SCHEMA, None),
+    (
+        SERVICE_RESET_FLOW_BASELINES,
+        handle_reset_flow_baselines,
+        _RESET_FLOW_BASELINES_SCHEMA,
+        None,
+    ),
     (
         SERVICE_SET_NOTIFICATION_CONFIG,
         handle_set_notification_config,
@@ -4259,6 +4416,9 @@ def _async_unregister_services(hass: HomeAssistant) -> None:
         SERVICE_SET_ZONE_MOISTURE,
         SERVICE_CLEAR_RAIN_LOCKOUT,
         SERVICE_EXTEND_RAIN_LOCKOUT,
+        SERVICE_SET_LEAK_CONFIG,
+        SERVICE_CLEAR_LEAK_LOCKOUT,
+        SERVICE_RESET_FLOW_BASELINES,
         SERVICE_SET_NOTIFICATION_CONFIG,
         SERVICE_TEST_NOTIFICATION,
         SERVICE_START_ESTABLISHMENT,

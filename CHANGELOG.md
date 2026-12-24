@@ -20,6 +20,77 @@ project uses [Semantic Versioning](https://semver.org/).
   zones, and the rain lockout are unchanged. Naming a plant that these pages
   cover can now set a different cadence than the old table.
 
+## v1.66.0 — 2026-12-24 — minor
+
+**Flow-rate monitoring: per-run logging, few-percent deviation flags, and
+monthly consumption — built for rate-style Zigbee water meters.**
+
+v1.65 needed a cumulative counter. Most Zigbee irrigation meters lead with an
+instantaneous flow-rate sensor instead — so `set_leak_config` now takes
+`flow_rate_sensor`, and either meter shape (or both) powers everything:
+
+- **Every run is logged** (capped at 200): volume, duration, steady rate,
+  baseline, verdict. With only a rate sensor, volume is integrated from its
+  readings (trapezoid over irregular reporting); with both, the counter wins.
+- **Steady-rate deviation flags, both directions, at a few percent.** After
+  the grace window, each solo run's time-weighted steady rate is compared to
+  the zone's learned normal. LOW by the threshold (default 5%, tunable to 3)
+  suggests clogged emitters or a half-open valve; HIGH suggests a popped
+  emitter or line leak. Flags notify at IMPORTANT priority (the 30% leak path
+  stays CRITICAL) and fire `complete_irrigation_flow_deviation` on the bus.
+  Low and high thresholds are independent.
+- **Monthly consumption tracking** with 24 months of history, in a new
+  `Monthly irrigation water` sensor; `Last run water use` exposes the latest
+  run with its verdict. Both display in the user's chosen unit
+  (`flow_display_unit`: L or gal) — stored in liters, converted automatically
+  everywhere at once.
+- **The v1.65 emergency leak path now works with only a rate sensor**: mid-run
+  volume falls back to integration when no counter is configured.
+
+20 new tests (10 pure, 10 glue). Same trust rules as v1.65: unreadable meter
+= unknown, never an alarm; only solo runs learn or get judged; flagged runs
+never teach the baseline.
+
+## v1.65.0 — 2026-12-24 — minor
+
+**Leak detection from a water flow meter.**
+
+Point `set_leak_config` at your meter's cumulative total sensor (L, gal, m³ or
+ft³) and the integration learns each zone's normal water use from its first few
+runs — median liters-per-minute over a rolling window, so one odd run cannot
+skew it. From then on, every run is judged as it happens:
+
+- **A run using far more water than normal is flagged mid-run** — not after.
+  "Far more" means BOTH over the percentage threshold (default 30%) and over an
+  absolute floor (default 8 L), so micro-zones don't false-alarm on drift. The
+  first two minutes are judgment-free while pipes pressurize.
+- **You get a critical-priority notification** (bypasses quiet hours) and a
+  `complete_irrigation_leak_detected` event on the HA bus for automations.
+- **Optional auto-shutoff** (`leak_auto_shutoff`): the zone is stopped on the
+  spot and locked out — `run_zone` refuses it (manual, scheduled, and
+  restart-resume paths alike) until `clear_leak_lockout` is called or the run
+  is forced with `ignore_leak_lockout`. A new `Leak lockout` binary sensor
+  (device class `problem`) mirrors the lockout state for dashboards.
+- **Trust engineering, both directions.** A meter that resets or drops offline
+  mid-run yields "unknown", never a false alarm — and never a learned sample.
+  Overlapping zones are monitored against the sum of their baselines (each over
+  its own elapsed time) but never learned from, since the meter shows only the
+  total. Flagged runs never teach the baseline that a leak is normal.
+- `reset_flow_baselines` forgets a zone's learned normal after you change
+  emitters or supply pressure.
+
+37 new tests (22 pure decision logic, 15 wiring). Not yet verified against a
+physical meter — the first real-world run should be watched.
+
+### Security
+
+- The coordinator config Store is opened with `private=True`, so the file
+  that holds weather, moisture, and leak-monitor state is not world-readable
+  on disk.
+- `set_leak_config`, `clear_leak_lockout`, and `reset_flow_baselines` require
+  an admin caller. Bypassing a leak lockout with `ignore_leak_lockout` does
+  too.
+
 ## v1.64.0 — 2026-11-04 — minor
 
 **Rain lockout follows the storm and the heat, per zone type.**
