@@ -194,3 +194,57 @@ def evaluate_wind_defer(wind_mph: float | None, threshold_mph: float) -> bool:
     if threshold_mph <= 0:
         return False
     return w >= threshold_mph
+
+
+# Freeze pause. Birdbath identification is explicit so the exemption can be
+# tested without the rain-lockout classifier. The canonical entity is
+# switch.bird_bath; a schedule or zone name that says birdbath is the
+# fallback when the entity id differs.
+FREEZE_PAUSE_REASON = "freeze pause"
+FREEZE_STOP_REASON = "stopped for freeze"
+_BIRDBATH_FREEZE_TOKENS = ("birdbath", "bird bath", "bird_bath", "bird-bath")
+
+
+def evaluate_freeze_pause(
+    temp_f: float | None,
+    threshold_f: float,
+    *,
+    enabled: bool = True,
+) -> bool:
+    """True when scheduled watering (except the birdbath) must pause.
+
+    Pause when freeze pause is enabled and the reading is at or below the
+    threshold. A missing, non-numeric, or non-finite reading fails OPEN
+    (returns False) so a bad sensor does not strand the yard.
+    """
+    if not enabled:
+        return False
+    if temp_f is None:
+        return False
+    try:
+        temp = float(temp_f)
+        threshold = float(threshold_f)
+    except (TypeError, ValueError):
+        return False
+    if not math.isfinite(temp) or not math.isfinite(threshold):
+        return False
+    return temp <= threshold
+
+
+def birdbath_freeze_exempt(
+    *,
+    zone_entity_id: str | None = None,
+    schedule_name: str | None = None,
+    zone_name: str | None = None,
+) -> bool:
+    """True when this run is a birdbath and freeze pause must not touch it.
+
+    The zone entity ``switch.bird_bath`` is always exempt. Otherwise the
+    zone id, zone friendly name, or schedule name may identify the birdbath
+    when the entity id is not the canonical switch.
+    """
+    zone = (zone_entity_id or "").strip()
+    if zone == "switch.bird_bath":
+        return True
+    blob = f"{zone} {zone_name or ''} {schedule_name or ''}".lower()
+    return any(token in blob for token in _BIRDBATH_FREEZE_TOKENS)

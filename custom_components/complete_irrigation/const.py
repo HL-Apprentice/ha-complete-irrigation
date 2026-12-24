@@ -132,6 +132,15 @@ SCHEDULE_COLOR_PALETTE = (
 DEFAULT_HOT_WEATHER_F = 100
 DEFAULT_HOT_WEATHER_BOOST_PCT = 25
 
+# Freeze pause. Scheduled runs do not start at or below this Fahrenheit
+# reading. Missing keys use these defaults; schedule storage is unchanged.
+DEFAULT_FREEZE_PAUSE_ENABLED = True
+DEFAULT_FREEZE_THRESHOLD_F = 34.0
+FREEZE_THRESHOLD_MIN_F = -20.0
+FREEZE_THRESHOLD_MAX_F = 50.0
+# Canonical birdbath zone. Freeze pause never blocks this valve.
+FREEZE_EXEMPT_BIRDBATH_ZONE = "switch.bird_bath"
+
 # Rain lockout tiers — (rain_inches_lower_bound, lockout_hours).
 DEFAULT_RAIN_LOCKOUT_TIERS: list[tuple[float, int]] = [
     (0.10, 4),
