@@ -210,7 +210,7 @@ async def _async_load_config(hass: HomeAssistant, entry_id: str) -> dict[str, An
     """Load coordinator config (weather + zone moisture)."""
     from homeassistant.helpers.storage import Store
 
-    helper = Store(hass, STORAGE_VERSION, _storage_key(entry_id, "config"))
+    helper = Store(hass, STORAGE_VERSION, _storage_key(entry_id, "config"), private=True)
     data = await helper.async_load()
     return data or {}
 
@@ -218,7 +218,7 @@ async def _async_load_config(hass: HomeAssistant, entry_id: str) -> dict[str, An
 async def _async_save_config(hass: HomeAssistant, entry_id: str, config: dict[str, Any]) -> None:
     from homeassistant.helpers.storage import Store
 
-    helper = Store(hass, STORAGE_VERSION, _storage_key(entry_id, "config"))
+    helper = Store(hass, STORAGE_VERSION, _storage_key(entry_id, "config"), private=True)
     await helper.async_save(config)
 
 
@@ -796,6 +796,7 @@ class ScheduleCoordinator:
             "_cancel_eto",
             "_cancel_resume",
             "_cancel_lockout_expiry",
+            "_flow_monitor_unsub",
         ):
             cancel = getattr(self, cancel_attr, None)
             if cancel:

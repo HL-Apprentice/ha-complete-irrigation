@@ -28,7 +28,12 @@ async def async_setup_entry(
 ) -> None:
     entry_data = hass.data[DOMAIN][entry.entry_id]
     coordinator = entry_data["coordinator"]
-    async_add_entities([RainLockoutBinarySensor(coordinator, entry.entry_id)])
+    async_add_entities(
+        [
+            RainLockoutBinarySensor(coordinator, entry.entry_id),
+            LeakLockoutBinarySensor(coordinator, entry.entry_id),
+        ]
+    )
 
 
 class RainLockoutBinarySensor(BinarySensorEntity):
@@ -84,3 +89,41 @@ class RainLockoutBinarySensor(BinarySensorEntity):
         """Called by the coordinator on state changes."""
         if self.hass is not None:
             self.async_write_ha_state()
+
+
+class LeakLockoutBinarySensor(BinarySensorEntity):
+    """v1.64 — ON while any zone is locked out by leak detection.
+
+    device_class "problem" so dashboards and voice assistants read it as an
+    alert, and user automations can trigger on it (sirens, valves, cameras).
+    Polls (30 s default): lockouts change rarely and only via our own
+    services, so a listener plumb-through is not worth the coupling.
+    """
+
+    _attr_has_entity_name = True
+    _attr_name = "Leak lockout"
+    _attr_icon = "mdi:pipe-leak"
+    _attr_device_class = "problem"
+
+    def __init__(self, coordinator, entry_id: str) -> None:
+        self._coordinator = coordinator
+        self._entry_id = entry_id
+        self._attr_unique_id = f"{DOMAIN}_{entry_id}_leak_lockout"
+
+    @property
+    def device_info(self) -> DeviceInfo:
+        return DeviceInfo(
+            identifiers={(DOMAIN, self._entry_id)},
+            name=NAME,
+            manufacturer="HL-Apprentice",
+            entry_type=None,
+        )
+
+    @property
+    def is_on(self) -> bool:
+        return bool((self._coordinator.config or {}).get("leak_lockouts"))
+
+    @property
+    def extra_state_attributes(self) -> dict:
+        lockouts = (self._coordinator.config or {}).get("leak_lockouts") or {}
+        return {"zones": sorted(lockouts), "details": lockouts}

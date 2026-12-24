@@ -20,7 +20,7 @@ if TYPE_CHECKING:
 
 _LOGGER = logging.getLogger(__name__)
 
-PLATFORMS: list[str] = ["calendar", "binary_sensor"]
+PLATFORMS: list[str] = ["calendar", "binary_sensor", "sensor"]
 
 PANEL_URL_PATH = "complete-irrigation"
 PANEL_STATIC_URL = "/complete_irrigation_panel"
@@ -195,6 +195,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         "cancel_handles": {},
         "coordinator": coordinator,
     }
+
+    # v1.64 — leak detection: subscribe to the configured flow meter (no-op
+    # until the user points set_leak_config at a sensor and enables it).
+    from .flow_glue import async_arm_flow_monitor
+
+    async_arm_flow_monitor(hass, coordinator)
 
     # PRD #13 — apply zone aliases the user set during config flow into
     # HA's entity registry, so panels/automations show the friendly names.

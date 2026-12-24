@@ -30,6 +30,16 @@ run_zone:
           step: 1
           mode: box
           unit_of_measurement: min
+    ignore_leak_lockout:
+      name: Ignore leak lockout
+      description: >
+        Run even though leak detection has locked this zone out. Use only
+        after inspecting the line — the lockout exists because the last run
+        used far more water than normal.
+      required: false
+      default: false
+      selector:
+        boolean:
 
 stop_zone:
   name: Stop zone
@@ -858,6 +868,157 @@ extend_rain_lockout:
           max: 14
           step: 0.25
           mode: box
+
+set_leak_config:
+  name: Set leak detection config
+  description: >
+    Configure leak detection from a water flow meter. Point flow_sensor at the
+    meter's CUMULATIVE total entity (state class total_increasing, unit L, gal,
+    m³ or ft³). The integration learns each zone's normal liters-per-minute
+    from its first few runs, then flags a run whose water use exceeds normal by
+    the threshold — notifying at critical priority and, if auto-shutoff is on,
+    stopping the zone and locking it out until you clear it.
+  fields:
+    flow_sensor:
+      name: Flow meter entity
+      description: Cumulative water meter sensor. Empty string clears it.
+      required: false
+      selector:
+        entity:
+          domain: sensor
+    flow_rate_sensor:
+      name: Flow-rate entity
+      description: >
+        Instantaneous flow-rate sensor (L/min, gal/min, m³/h...). Either meter
+        shape works — with only a rate sensor, run volume is integrated from
+        its readings. Empty string clears it.
+      required: false
+      selector:
+        entity:
+          domain: sensor
+    leak_detection_enabled:
+      name: Enabled
+      description: Master switch for leak monitoring.
+      required: false
+      selector:
+        boolean:
+    leak_threshold_pct:
+      name: Excess threshold (%)
+      description: >
+        Percent over the learned normal that counts as a leak. Default 30.
+      required: false
+      selector:
+        number:
+          min: 5
+          max: 500
+          step: 5
+          unit_of_measurement: "%"
+    leak_min_margin_l:
+      name: Minimum excess (liters)
+      description: >
+        Absolute liters over normal ALSO required, so tiny zones don't false-
+        alarm on a couple of liters of drift. Default 8.
+      required: false
+      selector:
+        number:
+          min: 0
+          max: 1000
+          step: 1
+    leak_grace_seconds:
+      name: Grace period (seconds)
+      description: >
+        Judgment-free window at the start of each cycle while pipes pressurize.
+        Default 120.
+      required: false
+      selector:
+        number:
+          min: 0
+          max: 1800
+          step: 30
+    leak_min_runs:
+      name: Learning runs
+      description: >
+        Completed runs required per zone before its baseline may judge.
+        Default 3.
+      required: false
+      selector:
+        number:
+          min: 1
+          max: 20
+          step: 1
+    leak_auto_shutoff:
+      name: Auto shutoff
+      description: >
+        On detection, stop the zone immediately and lock it out until
+        clear_leak_lockout is called. Off = notify only.
+      required: false
+      selector:
+        boolean:
+    flow_deviation_low_pct:
+      name: Low-flow flag (%)
+      description: >
+        Flag a run whose steady flow runs LOW by this percent vs the zone's
+        normal — clogged emitters, a blocked line, a valve not opening fully.
+        Default 5.
+      required: false
+      selector:
+        number:
+          min: 1
+          max: 50
+          step: 1
+          unit_of_measurement: "%"
+    flow_deviation_high_pct:
+      name: High-flow flag (%)
+      description: >
+        Flag a run whose steady flow runs HIGH by this percent vs the zone's
+        normal — a popped emitter, broken head, or line leak. Default 5.
+      required: false
+      selector:
+        number:
+          min: 1
+          max: 50
+          step: 1
+          unit_of_measurement: "%"
+    flow_display_unit:
+      name: Display unit
+      description: >
+        Unit for every water-volume display (monthly total, last-run use,
+        notifications). Conversions are automatic; data is stored in liters.
+      required: false
+      selector:
+        select:
+          options:
+            - "L"
+            - "gal"
+
+clear_leak_lockout:
+  name: Clear leak lockout
+  description: >
+    Re-enable a zone that leak detection shut off, after you've inspected the
+    line. Omit the entity to clear every locked-out zone.
+  fields:
+    entity_id:
+      name: Zone switch
+      description: The locked-out zone. Omit to clear all.
+      required: false
+      selector:
+        entity:
+          domain: switch
+
+reset_flow_baselines:
+  name: Reset flow baselines
+  description: >
+    Forget the learned normal water use (one zone, or all). Do this after
+    changing emitters, heads, or supply pressure — the old normal no longer
+    applies and would flag the new normal as a leak.
+  fields:
+    entity_id:
+      name: Zone switch
+      description: The zone to reset. Omit to reset all.
+      required: false
+      selector:
+        entity:
+          domain: switch
 
 set_general_config:
   name: Set general integration config
