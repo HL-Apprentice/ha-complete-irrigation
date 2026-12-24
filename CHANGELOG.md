@@ -24,6 +24,17 @@ project uses [Semantic Versioning](https://semver.org/).
   fails open, logs one warning, and does not pause watering. Freeze state
   is on the health feed, the config payload, and
   `binary_sensor.*_freeze_pause`. Schedule storage is unchanged.
+- **Outdoor Dream Builder plants now feed curated care.** 207 pages from
+  [Outdoor Dream Builder](https://www.outdoordreambuilder.com/plants), fetched
+  2026-11-07, are stored as printed and merged into `lookup_care`. The USDA
+  Quick Stats range is the canonical zone; a conflicting narrative range is
+  kept beside it and is not used for the cold limit. Cold tolerance is that
+  zone's USDA minimum (zone 9 is 20 F). The site's water classes are mapped
+  onto the existing irrigation labels; they are not the UC WUCOLS dataset.
+  A stated hot-season interval uses its shorter end. An existing species row
+  is never given a longer gap between waterings. Genus rows stay. Schedules,
+  zones, and the rain lockout are unchanged. Naming a plant that these pages
+  cover can now set a different cadence than the old table.
 
 ## v1.64.0 — 2026-11-04 — minor
 
